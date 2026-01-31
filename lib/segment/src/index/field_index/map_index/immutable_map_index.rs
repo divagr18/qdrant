@@ -426,6 +426,56 @@ where
         })
     }
 
+    pub fn check_values_any_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        check_fn: impl Fn(&N) -> bool,
+    ) -> bitvec::vec::BitVec {
+        let mut results = bitvec::vec::BitVec::with_capacity(point_ids.len());
+        for &idx in point_ids {
+            let matched = self.point_to_values.check_values_any(idx, |v| {
+                check_fn(v.borrow())
+            });
+            results.push(matched);
+        }
+        results
+    }
+
+    /// Optimized batch check for exact value match.
+    /// Uses O(1) HashMap lookup + binary search in sorted container.
+    #[inline]
+    pub fn check_value_exact_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        value: &N,
+    ) -> bitvec::vec::BitVec {
+        let mut results = bitvec::vec::BitVec::with_capacity(point_ids.len());
+        
+        if let Some(entry) = self.value_to_points.get(value) {
+            let range = entry.range.start as usize..entry.range.end as usize;
+            let container_slice = &self.value_to_points_container[range.clone()];
+            
+            // Use binary search for each point - container is sorted
+            for &idx in point_ids {
+                let found = container_slice.binary_search(&idx).is_ok();
+                // Also check if not deleted
+                let matched = found && {
+                    if let Ok(pos) = container_slice.binary_search(&idx) {
+                        let abs_pos = range.start + pos;
+                        !self.deleted_value_to_points_container.get(abs_pos).map(|b| *b).unwrap_or(false)
+                    } else {
+                        false
+                    }
+                };
+                results.push(matched);
+            }
+        } else {
+            // Value doesn't exist in index - all false
+            results.resize(point_ids.len(), false);
+        }
+        results
+    }
+
     pub fn get_values(&self, idx: PointOffsetType) -> Option<impl Iterator<Item = &N> + '_> {
         Some(self.point_to_values.get_values(idx)?.map(|v| v.borrow()))
     }

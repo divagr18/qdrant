@@ -178,6 +178,22 @@ impl MutableNullIndex {
         self.storage.is_null_flags.get(id)
     }
 
+    pub fn values_is_empty_batch(&self, point_ids: &[PointOffsetType]) -> bitvec::vec::BitVec {
+        let mut results = bitvec::vec::BitVec::with_capacity(point_ids.len());
+        for &id in point_ids {
+            results.push(self.values_is_empty(id));
+        }
+        results
+    }
+
+    pub fn values_is_null_batch(&self, point_ids: &[PointOffsetType]) -> bitvec::vec::BitVec {
+        let mut results = bitvec::vec::BitVec::with_capacity(point_ids.len());
+        for &id in point_ids {
+            results.push(self.values_is_null(id));
+        }
+        results
+    }
+
     pub fn get_telemetry_data(&self) -> PayloadIndexTelemetry {
         let points_count = self.storage.has_values_flags.len();
 

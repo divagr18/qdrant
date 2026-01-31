@@ -87,6 +87,19 @@ impl BoolIndex {
         }
     }
 
+    pub fn check_values_any_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        is_true: bool,
+        _hw_counter: &HardwareCounterCell,
+    ) -> bitvec::vec::BitVec {
+        match self {
+            #[cfg(feature = "rocksdb")]
+            BoolIndex::Simple(index) => index.check_values_any_batch(point_ids, is_true),
+            BoolIndex::Mmap(index) => index.check_values_any_batch(point_ids, is_true),
+        }
+    }
+
     pub fn values_is_empty(&self, point_id: PointOffsetType) -> bool {
         match self {
             #[cfg(feature = "rocksdb")]

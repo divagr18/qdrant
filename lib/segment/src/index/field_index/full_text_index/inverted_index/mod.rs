@@ -376,6 +376,14 @@ pub trait InvertedIndex {
 
     fn check_match(&self, parsed_query: &ParsedQuery, point_id: PointOffsetType) -> bool;
 
+    fn check_match_batch(&self, parsed_query: &ParsedQuery, point_ids: &[PointOffsetType]) -> bitvec::vec::BitVec {
+        let mut results = bitvec::vec::BitVec::with_capacity(point_ids.len());
+        for &point_id in point_ids {
+            results.push(self.check_match(parsed_query, point_id));
+        }
+        results
+    }
+
     fn values_is_empty(&self, point_id: PointOffsetType) -> bool;
 
     fn values_count(&self, point_id: PointOffsetType) -> usize;

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use bitvec::prelude::*;
 use common::counter::conditioned_counter::ConditionedCounter;
 use common::types::PointOffsetType;
 use memmap2::Mmap;
@@ -318,6 +319,58 @@ impl<T: MmapValue + ?Sized> MmapPointToValues<T> {
                 false
             })
             .unwrap_or(false)
+    }
+
+    pub fn check_values_any_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        check_fn: impl Fn(T::Referenced<'_>) -> bool,
+        pre_check: impl Fn(PointOffsetType) -> bool,
+        hw_counter: &ConditionedCounter,
+    ) -> BitVec {
+        let mut results = BitVec::with_capacity(point_ids.len());
+        let hw_cell = hw_counter.payload_index_io_read_counter();
+
+        for &point_id in point_ids {
+            // Early check before doing any work
+            if !pre_check(point_id) {
+                results.push(false);
+                continue;
+            }
+
+            // Measure IO overhead of `self.get_range()`
+            hw_cell.incr_delta(MMAP_PTV_ACCESS_OVERHEAD);
+
+            let matched = self
+                .get_range(point_id)
+                .map(|range| {
+                    let mut value_offset = range.start as usize;
+                    // Optimization: Use count directly in loop
+                    for _ in 0..range.count {
+                        // Safety: get_range() ensures range is valid
+                        if let Some(bytes) = self.mmap.get(value_offset..) {
+                            if let Some(value) = T::read_from_mmap(bytes) {
+                                let mmap_size = T::mmapped_size(value.clone());
+                                hw_cell.incr_delta(mmap_size);
+                                if check_fn(value) {
+                                    return true;
+                                }
+                                value_offset += mmap_size;
+                            } else {
+                                // Invalid data, stop checking this point
+                                break; 
+                            }
+                        } else {
+                            // Out of bounds, should not happen
+                            break;
+                        }
+                    }
+                    false
+                })
+                .unwrap_or(false);
+            results.push(matched);
+        }
+        results
     }
 
     pub fn get_values<'a>(

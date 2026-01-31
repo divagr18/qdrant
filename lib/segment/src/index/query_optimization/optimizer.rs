@@ -8,6 +8,9 @@ use crate::index::query_estimator::{
     combine_min_should_estimations, combine_must_estimations, combine_should_estimations,
     invert_estimation,
 };
+use crate::index::query_optimization::batch_filter::{
+    OptimizedBatchCondition, OptimizedBatchFilter,
+};
 use crate::index::query_optimization::optimized_filter::{
     OptimizedCondition, OptimizedFilter, OptimizedMinShould,
 };
@@ -202,6 +205,183 @@ impl StructPayloadIndex {
         let mut converted =
             self.convert_conditions(conditions, payload_provider, total, hw_counter);
         // More probable conditions first, as it will be reverted
+        converted.sort_by_key(|(_, estimation)| estimation.exp);
+        let (conditions, estimations): (Vec<_>, Vec<_>) = converted.into_iter().unzip();
+
+        (
+            conditions,
+            combine_must_estimations(
+                &estimations
+                    .into_iter()
+                    .map(|estimation| invert_estimation(&estimation, total))
+                    .collect_vec(),
+                total,
+            ),
+        )
+    }
+
+    pub fn optimize_batch_filter<'a>(
+        &'a self,
+        filter: &'a Filter,
+        payload_provider: PayloadProvider,
+        total: usize,
+        hw_counter: &HardwareCounterCell,
+    ) -> (OptimizedBatchFilter<'a>, CardinalityEstimation) {
+        let mut filter_estimations: Vec<CardinalityEstimation> = vec![];
+
+        let optimized_filter = OptimizedBatchFilter {
+            should: filter.should.as_ref().and_then(|conditions| {
+                if !conditions.is_empty() {
+                    let (optimized_conditions, estimation) = self.optimize_batch_should(
+                        conditions,
+                        payload_provider.clone(),
+                        total,
+                        hw_counter,
+                    );
+                    filter_estimations.push(estimation);
+                    Some(optimized_conditions)
+                } else {
+                    None
+                }
+            }),
+            min_should: filter.min_should.as_ref().and_then(
+                |MinShould {
+                     conditions,
+                     min_count,
+                 }| {
+                    if !conditions.is_empty() {
+                        let (optimized_conditions, estimation) = self.optimize_batch_min_should(
+                            conditions,
+                            *min_count,
+                            payload_provider.clone(),
+                            total,
+                            hw_counter,
+                        );
+                        filter_estimations.push(estimation);
+                        Some(crate::index::query_optimization::batch_filter::OptimizedBatchMinShould {
+                            conditions: optimized_conditions,
+                            min_count: *min_count,
+                        })
+                    } else {
+                        None
+                    }
+                },
+            ),
+            must: filter.must.as_ref().and_then(|conditions| {
+                if !conditions.is_empty() {
+                    let (optimized_conditions, estimation) =
+                        self.optimize_batch_must(conditions, payload_provider.clone(), total, hw_counter);
+                    filter_estimations.push(estimation);
+                    Some(optimized_conditions)
+                } else {
+                    None
+                }
+            }),
+            must_not: filter.must_not.as_ref().and_then(|conditions| {
+                if !conditions.is_empty() {
+                    let (optimized_conditions, estimation) =
+                        self.optimize_batch_must_not(conditions, payload_provider, total, hw_counter);
+                    filter_estimations.push(estimation);
+                    Some(optimized_conditions)
+                } else {
+                    None
+                }
+            }),
+        };
+
+        (
+            optimized_filter,
+            combine_must_estimations(&filter_estimations, total),
+        )
+    }
+
+    pub fn convert_batch_conditions<'a>(
+        &'a self,
+        conditions: &'a [Condition],
+        payload_provider: PayloadProvider,
+        total: usize,
+        hw_counter: &HardwareCounterCell,
+    ) -> Vec<(OptimizedBatchCondition<'a>, CardinalityEstimation)> {
+        conditions
+            .iter()
+            .map(|condition| match condition {
+                Condition::Filter(filter) => {
+                    let (optimized_filter, estimation) =
+                        self.optimize_batch_filter(filter, payload_provider.clone(), total, hw_counter);
+                    (OptimizedBatchCondition::Filter(optimized_filter), estimation)
+                }
+                _ => {
+                    let estimation = self.condition_cardinality(condition, None, hw_counter);
+                    let condition_checker =
+                        self.condition_batch_converter(condition, payload_provider.clone(), hw_counter);
+                    (OptimizedBatchCondition::Checker(condition_checker), estimation)
+                }
+            })
+            .collect()
+    }
+
+    fn optimize_batch_should<'a>(
+        &'a self,
+        conditions: &'a [Condition],
+        payload_provider: PayloadProvider,
+        total: usize,
+        hw_counter: &HardwareCounterCell,
+    ) -> (Vec<OptimizedBatchCondition<'a>>, CardinalityEstimation) {
+        let mut converted =
+            self.convert_batch_conditions(conditions, payload_provider, total, hw_counter);
+        converted.sort_by_key(|(_, estimation)| Reverse(estimation.exp));
+        let (conditions, estimations): (Vec<_>, Vec<_>) = converted.into_iter().unzip();
+
+        (conditions, combine_should_estimations(&estimations, total))
+    }
+
+    fn optimize_batch_min_should<'a>(
+        &'a self,
+        conditions: &'a [Condition],
+        min_count: usize,
+        payload_provider: PayloadProvider,
+        total: usize,
+        hw_counter: &HardwareCounterCell,
+    ) -> (Vec<OptimizedBatchCondition<'a>>, CardinalityEstimation) {
+        let mut converted =
+            self.convert_batch_conditions(conditions, payload_provider, total, hw_counter);
+        if min_count < conditions.len() / 2 {
+            converted.sort_by_key(|(_, estimation)| Reverse(estimation.exp));
+        } else {
+            converted.sort_by_key(|(_, estimation)| estimation.exp);
+        }
+        let (conditions, estimations): (Vec<_>, Vec<_>) = converted.into_iter().unzip();
+
+        (
+            conditions,
+            combine_min_should_estimations(&estimations, min_count, total),
+        )
+    }
+
+    fn optimize_batch_must<'a>(
+        &'a self,
+        conditions: &'a [Condition],
+        payload_provider: PayloadProvider,
+        total: usize,
+        hw_counter: &HardwareCounterCell,
+    ) -> (Vec<OptimizedBatchCondition<'a>>, CardinalityEstimation) {
+        let mut converted =
+            self.convert_batch_conditions(conditions, payload_provider, total, hw_counter);
+        converted.sort_by_key(|(_, estimation)| estimation.exp);
+        let (conditions, estimations): (Vec<_>, Vec<_>) = converted.into_iter().unzip();
+
+        (conditions, combine_must_estimations(&estimations, total))
+    }
+
+    fn optimize_batch_must_not<'a>(
+        &'a self,
+        conditions: &'a [Condition],
+        payload_provider: PayloadProvider,
+        total: usize,
+        hw_counter: &HardwareCounterCell,
+    ) -> (Vec<OptimizedBatchCondition<'a>>, CardinalityEstimation) {
+        let mut converted =
+            self.convert_batch_conditions(conditions, payload_provider, total, hw_counter);
         converted.sort_by_key(|(_, estimation)| estimation.exp);
         let (conditions, estimations): (Vec<_>, Vec<_>) = converted.into_iter().unzip();
 

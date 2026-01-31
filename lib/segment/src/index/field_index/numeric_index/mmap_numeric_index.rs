@@ -1,3 +1,4 @@
+use bitvec::prelude::*;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
@@ -248,6 +249,29 @@ impl<T: Encodable + Numericable + Default + MmapValue> MmapNumericIndex<T> {
         } else {
             false
         }
+    }
+
+    pub fn check_values_any_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        check_fn: impl Fn(&T) -> bool,
+        hw_counter: &HardwareCounterCell,
+    ) -> BitVec {
+        let hw_counter = self.make_conditioned_counter(hw_counter);
+        
+        // We can optimize this by batching the deleted check as well?
+        // But MmapPointToValues::check_values_any_batch takes a list of point_ids.
+        // We should first filter out deleted points or handle them inside the loop?
+        // Actually, we should let `point_to_values` handle raw checks, and we apply deletion mask.
+        // But `deleted` is a BitSlice.
+        
+        let results = self.storage.point_to_values.check_values_any_batch(
+            point_ids,
+            |v| check_fn(T::from_referenced(&v)),
+            |p| self.storage.deleted.get(p as usize).map(|d| !d).unwrap_or(true),
+            &hw_counter,
+        );
+        results
     }
 
     pub fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = T> + '_>> {

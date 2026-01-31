@@ -197,6 +197,21 @@ impl FieldIndex {
         }
     }
 
+    pub fn check_values_any_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        check_fn: impl Fn(&Value) -> bool,
+        hw_counter: &HardwareCounterCell,
+    ) -> Option<bitvec::prelude::BitVec> {
+        match self {
+            FieldIndex::IntIndex(index) => Some(index.check_values_any_batch(point_ids, |v| check_fn(&Value::from(*v)), hw_counter)),
+            FieldIndex::FloatIndex(index) => Some(index.check_values_any_batch(point_ids, |v| check_fn(&Value::from(*v)), hw_counter)),
+            FieldIndex::DatetimeIndex(index) => Some(index.check_values_any_batch(point_ids, |v| check_fn(&Value::from(*v)), hw_counter)),
+            // For other indexes, we return None
+            _ => None,
+        }
+    }
+
     fn get_payload_field_index(&self) -> &dyn PayloadFieldIndex {
         match self {
             FieldIndex::IntIndex(payload_field_index) => payload_field_index.inner(),

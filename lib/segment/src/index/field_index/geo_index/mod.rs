@@ -244,6 +244,19 @@ impl GeoMapIndex {
         }
     }
 
+    pub fn check_values_any_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        hw_counter: &HardwareCounterCell,
+        check_fn: impl Fn(&GeoPoint) -> bool,
+    ) -> bitvec::vec::BitVec {
+        let mut results = bitvec::vec::BitVec::with_capacity(point_ids.len());
+        for &idx in point_ids {
+            results.push(self.check_values_any(idx, hw_counter, &check_fn));
+        }
+        results
+    }
+
     pub fn values_count(&self, idx: PointOffsetType) -> usize {
         match self {
             GeoMapIndex::Mutable(index) => index.values_count(idx),

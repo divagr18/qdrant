@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::index::field_index::FieldIndex;
 use crate::index::field_index::null_index::MutableNullIndex;
+use crate::index::query_optimization::batch_filter::ConditionBatchCheckerFn;
 use crate::index::query_optimization::optimized_filter::ConditionCheckerFn;
 use crate::index::query_optimization::payload_provider::PayloadProvider;
 use crate::index::struct_payload_index::StructPayloadIndex;
@@ -194,6 +195,324 @@ impl StructPayloadIndex {
             }
             Condition::Filter(_) => unreachable!(),
         }
+    }
+
+    pub fn condition_batch_converter<'a>(
+        &'a self,
+        condition: &'a Condition,
+        payload_provider: PayloadProvider,
+        hw_counter: &HardwareCounterCell,
+    ) -> ConditionBatchCheckerFn<'a> {
+        let id_tracker = self.id_tracker.borrow();
+        let field_indexes = &self.field_indexes;
+        match condition {
+             Condition::Field(field_condition) => field_indexes
+                .get(&field_condition.key)
+                .and_then(|indexes| {
+                    indexes.iter().find_map(move |index| {
+                        let hw_acc = hw_counter.new_accumulator();
+                        field_condition_index_batch(index, field_condition, hw_acc)
+                    })
+                })
+                .unwrap_or_else(|| {
+                    // Fallback to scalar adapter
+                    let hw = hw_counter.fork();
+                    let scalar_checker = self.condition_converter(condition, payload_provider, &hw);
+                    Box::new(move |point_ids| {
+                         let mut res = bitvec::vec::BitVec::with_capacity(point_ids.len());
+                         for &id in point_ids {
+                             res.push(scalar_checker(id));
+                         }
+                         res
+                    })
+                }),
+            // Optimized HasId batch checker - uses HashSet lookup which is O(1)
+            Condition::HasId(has_id) => {
+                let segment_ids: AHashSet<_> = has_id
+                    .has_id
+                    .iter()
+                    .filter_map(|external_id| id_tracker.internal_id(*external_id))
+                    .collect();
+                Box::new(move |point_ids| {
+                    let mut res = bitvec::vec::BitVec::with_capacity(point_ids.len());
+                    for &id in point_ids {
+                        res.push(segment_ids.contains(&id));
+                    }
+                    res
+                })
+            }
+            // Optimized HasVector batch checker
+            Condition::HasVector(has_vector) => {
+                if let Some(vector_storage) =
+                    self.vector_storages.get(&has_vector.has_vector).cloned()
+                {
+                    Box::new(move |point_ids| {
+                        let storage = vector_storage.borrow();
+                        let mut res = bitvec::vec::BitVec::with_capacity(point_ids.len());
+                        for &id in point_ids {
+                            res.push(!storage.is_deleted_vector(id));
+                        }
+                        res
+                    })
+                } else {
+                    Box::new(|point_ids| bitvec::vec::BitVec::repeat(false, point_ids.len()))
+                }
+            }
+            // Optimized IsEmpty batch checker
+            Condition::IsEmpty(is_empty) => {
+                let field_indexes = field_indexes.get(&is_empty.is_empty.key);
+                let (primary_null_index, _fallback_index) = field_indexes
+                    .map(|field_indexes| get_is_empty_indexes(field_indexes))
+                    .unwrap_or((None, None));
+
+                if let Some(null_index) = primary_null_index {
+                    Box::new(move |point_ids| {
+                        null_index.values_is_empty_batch(point_ids)
+                    })
+                } else {
+                    // Fallback to scalar adapter
+                    let hw = hw_counter.fork();
+                    let scalar_checker = self.condition_converter(condition, payload_provider, &hw);
+                    Box::new(move |point_ids| {
+                        let mut res = bitvec::vec::BitVec::with_capacity(point_ids.len());
+                        for &id in point_ids {
+                            res.push(scalar_checker(id));
+                        }
+                        res
+                    })
+                }
+            }
+            // Optimized IsNull batch checker
+            Condition::IsNull(is_null) => {
+                let field_indexes = field_indexes.get(&is_null.is_null.key);
+                let null_index = field_indexes.and_then(|field_indexes| {
+                    field_indexes.iter().find_map(|index| {
+                        if let FieldIndex::NullIndex(null_index) = index {
+                            Some(null_index)
+                        } else {
+                            None
+                        }
+                    })
+                });
+
+                if let Some(null_index) = null_index {
+                    Box::new(move |point_ids| {
+                        null_index.values_is_null_batch(point_ids)
+                    })
+                } else {
+                    // Fallback to scalar adapter
+                    let hw = hw_counter.fork();
+                    let scalar_checker = self.condition_converter(condition, payload_provider, &hw);
+                    Box::new(move |point_ids| {
+                        let mut res = bitvec::vec::BitVec::with_capacity(point_ids.len());
+                        for &id in point_ids {
+                            res.push(scalar_checker(id));
+                        }
+                        res
+                    })
+                }
+            }
+            // Optimized CustomIdChecker batch - pre-computed HashSet
+            Condition::CustomIdChecker(cond) => {
+                let segment_ids: AHashSet<_> = id_tracker
+                    .iter_external()
+                    .filter(|&point_id| cond.0.check(point_id))
+                    .filter_map(|external_id| id_tracker.internal_id(external_id))
+                    .collect();
+                Box::new(move |point_ids| {
+                    let mut res = bitvec::vec::BitVec::with_capacity(point_ids.len());
+                    for &id in point_ids {
+                        res.push(segment_ids.contains(&id));
+                    }
+                    res
+                })
+            }
+            _ => {
+                 // Fallback for all other conditions
+                 let hw = hw_counter.fork();
+                 let scalar_checker = self.condition_converter(condition, payload_provider, &hw);
+                 Box::new(move |point_ids| {
+                     let mut res = bitvec::vec::BitVec::with_capacity(point_ids.len());
+                     for &id in point_ids {
+                         res.push(scalar_checker(id));
+                     }
+                     res
+                 })
+            }
+        }
+    }
+}
+
+pub fn field_condition_index_batch<'a>(
+    index: &'a FieldIndex,
+    field_condition: &FieldCondition,
+    hw_acc: HwMeasurementAcc,
+) -> Option<ConditionBatchCheckerFn<'a>> {
+    use crate::index::query_optimization::condition_converter::match_converter::get_match_batch_checkers;
+
+    match field_condition {
+        FieldCondition {
+            r#match: Some(cond_match),
+            ..
+        } => get_match_batch_checkers(index, cond_match.clone(), hw_acc),
+        FieldCondition {
+            range: Some(range),
+            ..
+        } => get_range_batch_checkers(index, *range, hw_acc),
+        FieldCondition {
+            geo_radius: Some(geo_radius),
+            ..
+        } => get_geo_radius_batch_checkers(index, *geo_radius, hw_acc),
+        FieldCondition {
+            geo_bounding_box: Some(geo_bounding_box),
+            ..
+        } => get_geo_bounding_box_batch_checkers(index, *geo_bounding_box, hw_acc),
+        FieldCondition {
+            geo_polygon: Some(geo_polygon),
+            ..
+        } => get_geo_polygon_batch_checkers(index, geo_polygon.clone(), hw_acc),
+        FieldCondition {
+            is_empty: Some(is_empty),
+            ..
+        } => get_is_empty_batch_checker(index, *is_empty),
+        FieldCondition {
+            is_null: Some(is_null),
+            ..
+        } => get_is_null_batch_checker(index, *is_null),
+        _ => None,
+    }
+}
+
+fn get_range_batch_checkers<'a>(
+    index: &'a FieldIndex,
+    range: RangeInterface,
+    hw_acc: HwMeasurementAcc,
+) -> Option<ConditionBatchCheckerFn<'a>> {
+    match range {
+        RangeInterface::Float(range) => get_float_range_batch_checkers(index, range, hw_acc),
+        RangeInterface::DateTime(range) => get_datetime_range_batch_checkers(index, range, hw_acc),
+    }
+}
+
+fn get_datetime_range_batch_checkers<'a>(
+    index: &'a FieldIndex,
+    range: Range<DateTimePayloadType>,
+    hw_acc: HwMeasurementAcc,
+) -> Option<ConditionBatchCheckerFn<'a>> {
+    match index {
+        FieldIndex::DatetimeIndex(num_index) => {
+            let range = range.map(|dt| dt.timestamp());
+            let hw_counter = hw_acc.get_counter_cell();
+            Some(Box::new(move |point_ids| {
+                num_index.check_values_any_batch(point_ids, |value| range.check_range(*value), &hw_counter)
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn get_geo_radius_batch_checkers<'a>(
+    index: &'a FieldIndex,
+    geo_radius: GeoRadius,
+    hw_acc: HwMeasurementAcc,
+) -> Option<ConditionBatchCheckerFn<'a>> {
+    let hw_counter = hw_acc.get_counter_cell();
+    match index {
+        FieldIndex::GeoIndex(geo_index) => Some(Box::new(move |point_ids| {
+            geo_index.check_values_any_batch(point_ids, &hw_counter, |value| geo_radius.check_point(value))
+        })),
+        _ => None,
+    }
+}
+
+fn get_geo_bounding_box_batch_checkers<'a>(
+    index: &'a FieldIndex,
+    geo_bounding_box: GeoBoundingBox,
+    hw_acc: HwMeasurementAcc,
+) -> Option<ConditionBatchCheckerFn<'a>> {
+    let hw_counter = hw_acc.get_counter_cell();
+    match index {
+        FieldIndex::GeoIndex(geo_index) => Some(Box::new(move |point_ids| {
+            geo_index.check_values_any_batch(point_ids, &hw_counter, |value| {
+                geo_bounding_box.check_point(value)
+            })
+        })),
+        _ => None,
+    }
+}
+
+fn get_geo_polygon_batch_checkers<'a>(
+    index: &'a FieldIndex,
+    geo_polygon: GeoPolygon,
+    hw_acc: HwMeasurementAcc,
+) -> Option<ConditionBatchCheckerFn<'a>> {
+    let polygon_wrapper = geo_polygon.convert();
+    let hw_counter = hw_acc.get_counter_cell();
+    match index {
+        FieldIndex::GeoIndex(geo_index) => Some(Box::new(move |point_ids| {
+            geo_index.check_values_any_batch(point_ids, &hw_counter, |value| {
+                polygon_wrapper.check_point(value)
+            })
+        })),
+        _ => None,
+    }
+}
+
+fn get_is_empty_batch_checker(index: &FieldIndex, is_empty: bool) -> Option<ConditionBatchCheckerFn<'_>> {
+    match index {
+        FieldIndex::NullIndex(null_index) => {
+            Some(Box::new(move |point_ids| {
+                let mut result = null_index.values_is_empty_batch(point_ids);
+                if !is_empty {
+                    // Invert the result if we're checking for NOT empty
+                    result.iter_mut().for_each(|mut bit| *bit = !*bit);
+                }
+                result
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn get_is_null_batch_checker(index: &FieldIndex, is_null: bool) -> Option<ConditionBatchCheckerFn<'_>> {
+    match index {
+        FieldIndex::NullIndex(null_index) => {
+            Some(Box::new(move |point_ids| {
+                let mut result = null_index.values_is_null_batch(point_ids);
+                if !is_null {
+                    // Invert the result if we're checking for NOT null
+                    result.iter_mut().for_each(|mut bit| *bit = !*bit);
+                }
+                result
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn get_float_range_batch_checkers<'a>(
+    index: &'a FieldIndex,
+    range: Range<OrderedFloat<FloatPayloadType>>,
+    hw_acc: HwMeasurementAcc,
+) -> Option<ConditionBatchCheckerFn<'a>> {
+    let hw_counter = hw_acc.get_counter_cell();
+    match index {
+        FieldIndex::IntIndex(num_index) => {
+            let range = range.map(|f| f.0 as IntPayloadType);
+            Some(Box::new(move |point_ids| {
+                num_index.check_values_any_batch(point_ids, |value| range.check_range(*value), &hw_counter)
+            }))
+        }
+        FieldIndex::FloatIndex(num_index) => {
+            Some(Box::new(move |point_ids| {
+                num_index.check_values_any_batch(
+                    point_ids,
+                    |value| range.check_range(OrderedFloat(*value)),
+                    &hw_counter,
+                )
+            }))
+        }
+        _ => None,
     }
 }
 

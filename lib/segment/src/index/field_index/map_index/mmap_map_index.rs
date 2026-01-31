@@ -214,6 +214,73 @@ impl<N: MapIndexKey + Key + ?Sized> MmapMapIndex<N> {
             })
     }
 
+    pub fn check_values_any_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        hw_counter: &HardwareCounterCell,
+        check_fn: impl Fn(&N) -> bool,
+    ) -> bitvec::vec::BitVec {
+        let hw_counter = self.make_conditioned_counter(hw_counter);
+        let hw_cell = hw_counter.payload_index_io_read_counter();
+
+        let mut results = bitvec::vec::BitVec::with_capacity(point_ids.len());
+        for &idx in point_ids {
+            // Measure self.deleted access
+            hw_cell.incr_delta(size_of::<bool>());
+
+            let matched = self.storage
+                .deleted
+                .get(idx as usize)
+                .filter(|b| !b)
+                .is_some_and(|_| {
+                    self.storage.point_to_values.check_values_any(
+                        idx,
+                        |v| check_fn(N::from_referenced(&v)),
+                        &hw_counter,
+                    )
+                });
+            results.push(matched);
+        }
+        results
+    }
+
+    /// Optimized batch check for exact value match.
+    /// Uses O(1) MmapHashMap lookup + binary search in sorted point slice.
+    #[inline]
+    pub fn check_value_exact_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        value: &N,
+        hw_counter: &HardwareCounterCell,
+    ) -> bitvec::vec::BitVec {
+        let hw_counter = self.make_conditioned_counter(hw_counter);
+        let hw_cell = hw_counter.payload_index_io_read_counter();
+        
+        let mut results = bitvec::vec::BitVec::with_capacity(point_ids.len());
+        
+        // Try to get the sorted slice of point IDs for this value
+        if let Ok(Some(value_points)) = self.storage.value_to_points.get(value) {
+            for &idx in point_ids {
+                hw_cell.incr_delta(size_of::<bool>());
+                
+                // Check deleted flag first
+                let is_deleted = self.storage.deleted.get(idx as usize).unwrap_or(true);
+                if is_deleted {
+                    results.push(false);
+                    continue;
+                }
+                
+                // Binary search in sorted slice - MmapHashMap stores values sorted
+                let found = value_points.binary_search(&idx).is_ok();
+                results.push(found);
+            }
+        } else {
+            // Value doesn't exist in index - all false
+            results.resize(point_ids.len(), false);
+        }
+        results
+    }
+
     pub fn get_values(
         &self,
         idx: PointOffsetType,

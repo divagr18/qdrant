@@ -221,3 +221,7 @@ harness = false
 [[bench]]
 name = "hnsw_incremental_build"
 harness = false
+
+[[bench]]
+name = "batch_filter_benchmark"
+harness = false

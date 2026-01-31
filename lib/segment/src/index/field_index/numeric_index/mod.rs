@@ -5,6 +5,7 @@ pub mod mutable_numeric_index;
 #[cfg(test)]
 mod tests;
 
+use bitvec::prelude::BitVec as Bitvec;
 use std::cmp::{max, min};
 use std::marker::PhantomData;
 use std::ops::Bound;
@@ -287,6 +288,31 @@ where
             NumericIndexInner::Mutable(index) => index.check_values_any(idx, check_fn),
             NumericIndexInner::Immutable(index) => index.check_values_any(idx, check_fn),
             NumericIndexInner::Mmap(index) => index.check_values_any(idx, check_fn, hw_counter),
+        }
+    }
+
+    pub fn check_values_any_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        check_fn: impl Fn(&T) -> bool,
+        hw_counter: &HardwareCounterCell,
+    ) -> Bitvec {
+        match self {
+            NumericIndexInner::Mutable(index) => {
+                 let mut res = Bitvec::with_capacity(point_ids.len());
+                 for &id in point_ids {
+                     res.push(index.check_values_any(id, &check_fn));
+                 }
+                 res
+            },
+            NumericIndexInner::Immutable(index) => {
+                 let mut res = Bitvec::with_capacity(point_ids.len());
+                 for &id in point_ids {
+                     res.push(index.check_values_any(id, &check_fn));
+                 }
+                 res
+            },
+            NumericIndexInner::Mmap(index) => index.check_values_any_batch(point_ids, check_fn, hw_counter),
         }
     }
 
@@ -638,6 +664,7 @@ where
     delegate! {
         to self.inner {
             pub fn check_values_any(&self, idx: PointOffsetType, check_fn: impl Fn(&T) -> bool, hw_counter: &HardwareCounterCell) -> bool;
+            pub fn check_values_any_batch(&self, point_ids: &[PointOffsetType], check_fn: impl Fn(&T) -> bool, hw_counter: &HardwareCounterCell) -> Bitvec;
             pub fn wipe(self) -> OperationResult<()>;
             pub fn get_telemetry_data(&self) -> PayloadIndexTelemetry;
             pub fn values_count(&self, idx: PointOffsetType) -> usize;

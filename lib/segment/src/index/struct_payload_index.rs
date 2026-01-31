@@ -100,6 +100,10 @@ pub struct StructPayloadIndex {
 }
 
 impl StructPayloadIndex {
+    pub fn payload(&self) -> Arc<AtomicRefCell<PayloadStorageEnum>> {
+        self.payload.clone()
+    }
+
     pub fn estimate_field_condition(
         &self,
         condition: &FieldCondition,

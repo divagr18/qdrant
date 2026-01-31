@@ -357,6 +357,45 @@ where
             .unwrap_or(false)
     }
 
+    pub fn check_values_any_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        check_fn: impl Fn(&N) -> bool,
+    ) -> bitvec::vec::BitVec {
+        let mut results = bitvec::vec::BitVec::with_capacity(point_ids.len());
+        for &idx in point_ids {
+            let matched = self
+                .point_to_values
+                .get(idx as usize)
+                .map(|values| values.iter().any(|v| check_fn(v.borrow())))
+                .unwrap_or(false);
+            results.push(matched);
+        }
+        results
+    }
+
+    /// Optimized batch check for exact value match.
+    /// Uses O(1) HashMap lookup + RoaringBitmap.contains() instead of iterating values.
+    #[inline]
+    pub fn check_value_exact_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        value: &N,
+    ) -> bitvec::vec::BitVec {
+        let mut results = bitvec::vec::BitVec::with_capacity(point_ids.len());
+        
+        if let Some(bitmap) = self.map.get(value) {
+            // Fast path: use RoaringBitmap.contains() for O(1) per point
+            for &idx in point_ids {
+                results.push(bitmap.contains(idx));
+            }
+        } else {
+            // Value doesn't exist in index - all false
+            results.resize(point_ids.len(), false);
+        }
+        results
+    }
+
     pub fn get_values(&self, idx: PointOffsetType) -> Option<impl Iterator<Item = &N> + '_> {
         Some(
             self.point_to_values

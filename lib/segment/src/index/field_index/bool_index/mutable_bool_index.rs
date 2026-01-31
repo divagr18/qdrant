@@ -180,6 +180,24 @@ impl MutableBoolIndex {
         }
     }
 
+    pub fn check_values_any_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        is_true: bool,
+    ) -> bitvec::vec::BitVec {
+        let mut results = bitvec::vec::BitVec::with_capacity(point_ids.len());
+        if is_true {
+            for &point_id in point_ids {
+                results.push(self.storage.trues_flags.get(point_id));
+            }
+        } else {
+            for &point_id in point_ids {
+                results.push(self.storage.falses_flags.get(point_id));
+            }
+        }
+        results
+    }
+
     pub fn values_is_empty(&self, point_id: PointOffsetType) -> bool {
         !self.storage.trues_flags.get(point_id) && !self.storage.falses_flags.get(point_id)
     }

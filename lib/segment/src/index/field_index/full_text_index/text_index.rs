@@ -215,6 +215,14 @@ impl FullTextIndex {
         }
     }
 
+    pub fn check_match_batch(&self, query: &ParsedQuery, point_ids: &[PointOffsetType]) -> bitvec::vec::BitVec {
+        match self {
+            Self::Mutable(index) => index.inverted_index.check_match_batch(query, point_ids),
+            Self::Immutable(index) => index.inverted_index.check_match_batch(query, point_ids),
+            Self::Mmap(index) => index.inverted_index.check_match_batch(query, point_ids),
+        }
+    }
+
     pub fn values_count(&self, point_id: PointOffsetType) -> usize {
         match self {
             Self::Mutable(index) => index.inverted_index.values_count(point_id),

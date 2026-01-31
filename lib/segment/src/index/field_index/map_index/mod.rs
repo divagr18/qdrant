@@ -185,6 +185,35 @@ where
         }
     }
 
+    pub fn check_values_any_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        hw_counter: &HardwareCounterCell,
+        check_fn: impl Fn(&N) -> bool,
+    ) -> bitvec::vec::BitVec {
+        match self {
+            MapIndex::Mutable(index) => index.check_values_any_batch(point_ids, check_fn),
+            MapIndex::Immutable(index) => index.check_values_any_batch(point_ids, check_fn),
+            MapIndex::Mmap(index) => index.check_values_any_batch(point_ids, hw_counter, check_fn),
+        }
+    }
+
+    /// Optimized batch check for exact value match.
+    /// Uses index-specific optimizations (RoaringBitmap.contains or binary search).
+    #[inline]
+    pub fn check_value_exact_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        value: &N,
+        hw_counter: &HardwareCounterCell,
+    ) -> bitvec::vec::BitVec {
+        match self {
+            MapIndex::Mutable(index) => index.check_value_exact_batch(point_ids, value),
+            MapIndex::Immutable(index) => index.check_value_exact_batch(point_ids, value),
+            MapIndex::Mmap(index) => index.check_value_exact_batch(point_ids, value, hw_counter),
+        }
+    }
+
     pub fn get_values(
         &self,
         idx: PointOffsetType,

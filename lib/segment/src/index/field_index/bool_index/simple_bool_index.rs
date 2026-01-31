@@ -253,6 +253,24 @@ impl SimpleBoolIndex {
         }
     }
 
+    pub fn check_values_any_batch(
+        &self,
+        point_ids: &[PointOffsetType],
+        is_true: bool,
+    ) -> bitvec::vec::BitVec {
+        let mut results = bitvec::vec::BitVec::with_capacity(point_ids.len());
+        if is_true {
+            for &point_id in point_ids {
+                results.push(self.values_has_true(point_id));
+            }
+        } else {
+            for &point_id in point_ids {
+                results.push(self.values_has_false(point_id));
+            }
+        }
+        results
+    }
+
     pub fn values_count(&self, point_id: PointOffsetType) -> usize {
         let binary_item = self.memory.get(point_id);
         usize::from(binary_item.has_true()) + usize::from(binary_item.has_false())

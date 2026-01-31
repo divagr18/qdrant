@@ -4,6 +4,7 @@ use indexmap::IndexSet;
 use uuid::Uuid;
 
 use crate::index::field_index::FieldIndex;
+use crate::index::query_optimization::batch_filter::ConditionBatchCheckerFn;
 use crate::index::query_optimization::optimized_filter::ConditionCheckerFn;
 use crate::payload_storage::condition_checker::INDEXSET_ITER_THRESHOLD;
 use crate::types::{
@@ -32,6 +33,73 @@ pub fn get_match_checkers(
     }
 }
 
+pub fn get_match_batch_checkers(
+    index: &FieldIndex,
+    cond_match: Match,
+    hw_acc: HwMeasurementAcc,
+) -> Option<ConditionBatchCheckerFn<'_>> {
+    match cond_match {
+        Match::Value(MatchValue { value }) => get_match_value_batch_checker(value, index, hw_acc),
+        Match::Any(MatchAny { any }) => get_match_any_batch_checker(any, index, hw_acc),
+        Match::Except(MatchExcept { except }) => get_match_except_batch_checker(except, index, hw_acc),
+        Match::Text(MatchText { text }) => get_match_text_batch_checker(text, TextQueryType::Text, index, hw_acc),
+        Match::TextAny(MatchTextAny { text_any }) => get_match_text_batch_checker(text_any, TextQueryType::TextAny, index, hw_acc),
+        Match::Phrase(MatchPhrase { phrase }) => get_match_text_batch_checker(phrase, TextQueryType::Phrase, index, hw_acc),
+    }
+}
+
+fn get_match_value_batch_checker(
+    value_variant: ValueVariants,
+    index: &FieldIndex,
+    hw_acc: HwMeasurementAcc,
+) -> Option<ConditionBatchCheckerFn<'_>> {
+    match (value_variant, index) {
+        (ValueVariants::Integer(value), FieldIndex::IntIndex(index)) => {
+            let hw_counter = hw_acc.get_counter_cell();
+            Some(Box::new(move |point_ids| {
+                index.check_values_any_batch(point_ids, |i| *i == value, &hw_counter)
+            }))
+        }
+        (ValueVariants::String(keyword), FieldIndex::KeywordIndex(index)) => {
+            let hw_counter = hw_acc.get_counter_cell();
+            // Use optimized exact match with RoaringBitmap/binary search
+            Some(Box::new(move |point_ids| {
+                index.check_value_exact_batch(point_ids, keyword.as_str(), &hw_counter)
+            }))
+        }
+        (ValueVariants::Integer(value), FieldIndex::IntMapIndex(index)) => {
+            let hw_counter = hw_acc.get_counter_cell();
+            // Use optimized exact match with RoaringBitmap/binary search
+            Some(Box::new(move |point_ids| {
+                index.check_value_exact_batch(point_ids, &value, &hw_counter)
+            }))
+        }
+        (ValueVariants::Bool(is_true), FieldIndex::BoolIndex(index)) => {
+            let hw_counter = hw_acc.get_counter_cell();
+            Some(Box::new(move |point_ids| {
+                index.check_values_any_batch(point_ids, is_true, &hw_counter)
+            }))
+        }
+        (ValueVariants::String(value), FieldIndex::UuidMapIndex(index)) => {
+            let uuid = Uuid::parse_str(&value).map(|uuid| uuid.as_u128()).ok()?;
+            let hw_counter = hw_acc.get_counter_cell();
+            // Use optimized exact match with RoaringBitmap/binary search
+            Some(Box::new(move |point_ids| {
+                index.check_value_exact_batch(point_ids, &uuid, &hw_counter)
+            }))
+        }
+        (ValueVariants::String(value), FieldIndex::UuidIndex(index)) => {
+            let uuid = Uuid::parse_str(&value).map(|uuid| uuid.as_u128()).ok()?;
+            let hw_counter = hw_acc.get_counter_cell();
+            Some(Box::new(move |point_ids| {
+                index.check_values_any_batch(point_ids, |i| *i == uuid, &hw_counter)
+            }))
+        }
+        // Fallback for other combinations
+        _ => None,
+    }
+}
+
 fn get_match_value_checker(
     value_variant: ValueVariants,
     index: &FieldIndex,
@@ -57,6 +125,12 @@ fn get_match_value_checker(
                 index.check_values_any(point_id, &hw_counter, |i| *i == value)
             }))
         }
+        (ValueVariants::Integer(value), FieldIndex::IntIndex(index)) => {
+            let hw_counter = hw_acc.get_counter_cell();
+            Some(Box::new(move |point_id: PointOffsetType| {
+                index.check_values_any(point_id, |i| *i == value, &hw_counter)
+            }))
+        }
         (ValueVariants::Bool(is_true), FieldIndex::BoolIndex(index)) => {
             let hw_counter = hw_acc.get_counter_cell();
             Some(Box::new(move |point_id: PointOffsetType| {
@@ -78,7 +152,7 @@ fn get_match_value_checker(
         | (ValueVariants::Integer(_), FieldIndex::FloatIndex(_))
         | (ValueVariants::Integer(_), FieldIndex::FullTextIndex(_))
         | (ValueVariants::Integer(_), FieldIndex::GeoIndex(_))
-        | (ValueVariants::Integer(_), FieldIndex::IntIndex(_))
+
         | (ValueVariants::Integer(_), FieldIndex::KeywordIndex(_))
         | (ValueVariants::Integer(_), FieldIndex::UuidIndex(_))
         | (ValueVariants::Integer(_), FieldIndex::UuidMapIndex(_))
@@ -294,5 +368,208 @@ fn get_match_text_checker(
         | FieldIndex::UuidIndex(_)
         | FieldIndex::UuidMapIndex(_)
         | FieldIndex::NullIndex(_) => None,
+    }
+}
+
+fn get_match_text_batch_checker(
+    text: String,
+    query_type: TextQueryType,
+    index: &FieldIndex,
+    hw_acc: HwMeasurementAcc,
+) -> Option<ConditionBatchCheckerFn<'_>> {
+    let hw_counter = hw_acc.get_counter_cell();
+    match index {
+        FieldIndex::FullTextIndex(full_text_index) => {
+            let query_opt = match query_type {
+                TextQueryType::Phrase => full_text_index.parse_phrase_query(&text, &hw_counter),
+                TextQueryType::Text => full_text_index.parse_text_query(&text, &hw_counter),
+                TextQueryType::TextAny => full_text_index.parse_text_any_query(&text, &hw_counter),
+            };
+
+            let Some(parsed_query) = query_opt else {
+                return Some(Box::new(|_| bitvec::vec::BitVec::repeat(false, 0)));
+            };
+
+            Some(Box::new(move |point_ids| {
+                full_text_index.check_match_batch(&parsed_query, point_ids)
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn get_match_any_batch_checker(
+    any_variant: AnyVariants,
+    index: &FieldIndex,
+    hw_acc: HwMeasurementAcc,
+) -> Option<ConditionBatchCheckerFn<'_>> {
+    match (any_variant, index) {
+        (AnyVariants::Strings(list), FieldIndex::KeywordIndex(index)) => {
+            let hw_counter = hw_acc.get_counter_cell();
+            if list.len() < INDEXSET_ITER_THRESHOLD {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, &hw_counter, |value| {
+                        list.iter().any(|s| s.as_str() == value)
+                    })
+                }))
+            } else {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, &hw_counter, |value| list.contains(value))
+                }))
+            }
+        }
+        (AnyVariants::Strings(list), FieldIndex::UuidMapIndex(index)) => {
+            let list = list
+                .iter()
+                .filter_map(|s| Uuid::parse_str(s).map(|uuid| uuid.as_u128()).ok())
+                .collect::<indexmap::IndexSet<_>>();
+            let hw_counter = hw_acc.get_counter_cell();
+            if list.len() < INDEXSET_ITER_THRESHOLD {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, &hw_counter, |value| {
+                        list.iter().any(|i| i == value)
+                    })
+                }))
+            } else {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, &hw_counter, |value| list.contains(value))
+                }))
+            }
+        }
+        (AnyVariants::Strings(list), FieldIndex::UuidIndex(index)) => {
+            let list = list
+                .iter()
+                .filter_map(|s| Uuid::parse_str(s).map(|uuid| uuid.as_u128()).ok())
+                .collect::<indexmap::IndexSet<_>>();
+            let hw_counter = hw_acc.get_counter_cell();
+            if list.len() < INDEXSET_ITER_THRESHOLD {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, |value| {
+                        list.iter().any(|i| *i == *value)
+                    }, &hw_counter)
+                }))
+            } else {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, |value| list.contains(value), &hw_counter)
+                }))
+            }
+        }
+        (AnyVariants::Integers(list), FieldIndex::IntMapIndex(index)) => {
+            let hw_counter = hw_acc.get_counter_cell();
+            if list.len() < INDEXSET_ITER_THRESHOLD {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, &hw_counter, |value| {
+                        list.iter().any(|i| i == value)
+                    })
+                }))
+            } else {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, &hw_counter, |value| list.contains(value))
+                }))
+            }
+        }
+        (AnyVariants::Integers(list), FieldIndex::IntIndex(index)) => {
+            let hw_counter = hw_acc.get_counter_cell();
+            if list.len() < INDEXSET_ITER_THRESHOLD {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, |value| {
+                        list.iter().any(|i| *i == *value)
+                    }, &hw_counter)
+                }))
+            } else {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, |value| list.contains(value), &hw_counter)
+                }))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn get_match_except_batch_checker(
+    except: AnyVariants,
+    index: &FieldIndex,
+    hw_acc: HwMeasurementAcc,
+) -> Option<ConditionBatchCheckerFn<'_>> {
+    match (except, index) {
+        (AnyVariants::Strings(list), FieldIndex::KeywordIndex(index)) => {
+            let hw_counter = hw_acc.get_counter_cell();
+            if list.len() < INDEXSET_ITER_THRESHOLD {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, &hw_counter, |value| {
+                        !list.iter().any(|s| s.as_str() == value)
+                    })
+                }))
+            } else {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, &hw_counter, |value| !list.contains(value))
+                }))
+            }
+        }
+        (AnyVariants::Strings(list), FieldIndex::UuidMapIndex(index)) => {
+            let list = list
+                .iter()
+                .filter_map(|s| Uuid::parse_str(s).map(|uuid| uuid.as_u128()).ok())
+                .collect::<indexmap::IndexSet<_>>();
+            let hw_counter = hw_acc.get_counter_cell();
+            if list.len() < INDEXSET_ITER_THRESHOLD {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, &hw_counter, |value| {
+                        !list.iter().any(|i| i == value)
+                    })
+                }))
+            } else {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, &hw_counter, |value| !list.contains(value))
+                }))
+            }
+        }
+        (AnyVariants::Strings(list), FieldIndex::UuidIndex(index)) => {
+            let list = list
+                .iter()
+                .filter_map(|s| Uuid::parse_str(s).map(|uuid| uuid.as_u128()).ok())
+                .collect::<indexmap::IndexSet<_>>();
+            let hw_counter = hw_acc.get_counter_cell();
+            if list.len() < INDEXSET_ITER_THRESHOLD {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, |value| {
+                        !list.iter().any(|i| *i == *value)
+                    }, &hw_counter)
+                }))
+            } else {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, |value| !list.contains(value), &hw_counter)
+                }))
+            }
+        }
+        (AnyVariants::Integers(list), FieldIndex::IntMapIndex(index)) => {
+            let hw_counter = hw_acc.get_counter_cell();
+            if list.len() < INDEXSET_ITER_THRESHOLD {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, &hw_counter, |value| {
+                        !list.iter().any(|i| i == value)
+                    })
+                }))
+            } else {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, &hw_counter, |value| !list.contains(value))
+                }))
+            }
+        }
+        (AnyVariants::Integers(list), FieldIndex::IntIndex(index)) => {
+            let hw_counter = hw_acc.get_counter_cell();
+            if list.len() < INDEXSET_ITER_THRESHOLD {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, |value| {
+                        !list.iter().any(|i| *i == *value)
+                    }, &hw_counter)
+                }))
+            } else {
+                Some(Box::new(move |point_ids| {
+                    index.check_values_any_batch(point_ids, |value| !list.contains(value), &hw_counter)
+                }))
+            }
+        }
+        _ => None,
     }
 }
